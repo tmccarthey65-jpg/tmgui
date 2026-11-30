@@ -7,7 +7,7 @@ use autodie;
 my ($action) = @ARGV or die "Usage: $0 mt|umt\n";
 
 my %cfg = (
-    share => '//REDACTED/docker/Plex/Shows/RecordedTV',
+    share => '//192.168.1.99/docker/Plex/Shows/RecordedTV',
     mount => '/home/timmccarthey/Public/TimShows',
     opts  => join(',',
         'credentials=/home/timmccarthey/.cifs-tim',

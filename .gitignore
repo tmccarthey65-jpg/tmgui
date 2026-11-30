@@ -1,12 +1,33 @@
+# ---- Secrets / local config ----
 plex_config.py
+moms_plex_config.py
 botfile.conf
 .tmdb-api-key
-*.bak
-*.bk
-*.gemini
 shares.json
 
-# Remote mount points
+# ---- Backups ----
+*.bak
+*.bak.*
+*.bk
+*.bk.*
+*.bad
+*.gemini
+
+# ---- Local mount placeholders / junk ----
+BIGSTORAGE
+
+# ---- Python bytecode / junk ----
+__pycache__/
+*.pyc
+
+# ---- Generated data (not source) ----
+*.csv
+*_state.json
+*_dates.json
+tmdb_watch_options.json
+copy_log*.txt
+
+# ---- Remote mount points ----
 DennisMovies/
 DennisShows/
 MikeMovies/

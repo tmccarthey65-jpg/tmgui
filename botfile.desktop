@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Plex Botfile Importer
+Comment=Sort new videos from ~/Videos into the NAS Plex libraries
+Exec=bash -c '/home/timmccarthey/Public/botfile.pl; echo; read -n1 -r -p "Done. Press any key to close..."'
+Icon=folder-videos
+Terminal=true
+Categories=AudioVideo;Utility;

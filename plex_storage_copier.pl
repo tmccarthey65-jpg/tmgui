@@ -446,24 +446,8 @@ $mw->after(100, sub {
     log_message("Cleaning empty folders in TimShows...", 'info');
     clean_empty_directories('/home/timmccarthey/Public/TimShows');
 
-    log_message("Updating Plex CSV exports (running plex_export.py)...", 'info');
-    open(my $ph, "python3 -u /home/timmccarthey/Public/plex_export.py 2>&1 |") or die "Can't fork: $!";
-    $mw->fileevent($ph, 'readable', sub {
-        if (defined(my $line = <$ph>)) {
-            chomp $line;
-            log_message($line, 'normal');
-        } else {
-            $mw->fileevent($ph, 'readable', '');
-            close($ph);
-            if ($? == 0) {
-                log_message("Plex export completed successfully.", 'success');
-            } else {
-                log_message("Error running plex_export.py (exit code $?)", 'error');
-            }
-            stop_blinking();
-            refresh_all();
-        }
-    });
+    stop_blinking();
+    refresh_all();
 });
 
 $mw->protocol('WM_DELETE_WINDOW', sub {

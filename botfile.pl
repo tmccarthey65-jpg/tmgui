@@ -1,6 +1,13 @@
 #!/usr/bin/perl
 use strict;
 use warnings;
+
+# Ensure Perl library search path includes local Perl 5.42 module installs (TMDB, Params::Validate)
+use lib qw(
+    /usr/local/lib64/perl5/5.42
+    /usr/local/share/perl5/5.42
+);
+
 use TMDB;
 use File::Copy qw(copy);
 use File::Path qw(make_path);
@@ -8,17 +15,46 @@ use File::Find qw(find);
 use File::Basename qw(basename dirname);
 use File::Spec;
 use JSON::PP qw(decode_json);
-use LWP::Simple;
+use LWP::Simple qw(get getstore is_success);
+use Getopt::Long qw(GetOptions);
+
+# --- Command Line Options ---------------------------------------------------
+my ($cli_dry_run, $cli_yes, $cli_input, $cli_output, $cli_tv_output,
+    $cli_genre_folders, $cli_copy_subs, $cli_help);
+
+GetOptions(
+    'dry-run|n'        => \$cli_dry_run,
+    'yes|y'            => \$cli_yes,
+    'input|i=s'        => \$cli_input,
+    'output|o=s'       => \$cli_output,
+    'tv-output=s'      => \$cli_tv_output,
+    'genre-folders!'   => \$cli_genre_folders,
+    'subtitles!'       => \$cli_copy_subs,
+    'help|h'           => \$cli_help,
+) or die "Error in command line arguments. Run with --help for usage.\n";
+
+if ($cli_help) {
+    print_usage();
+    exit 0;
+}
 
 # --- Configuration ---------------------------------------------------------
 # Settings are resolved in this order (first non-empty wins):
-#   1. environment variables: BOTFILE_API_KEY, BOTFILE_INPUT_DIR,
+#   1. command-line flags (--dry-run, --yes, --input, --output, etc.)
+#   2. environment variables: BOTFILE_API_KEY, BOTFILE_INPUT_DIR,
 #      BOTFILE_OUTPUT_DIR, BOTFILE_TV_OUTPUT_DIR
-#   2. botfile.conf sitting next to this script ("key = value" lines)
-#   3. the built-in defaults in load_config()
-# This lets the same script run unchanged whether the libraries are local
-# or Synology shares mounted on this machine -- only botfile.conf changes.
+#   3. botfile.conf sitting next to this script ("key = value" lines)
+#   4. the built-in defaults in load_config()
 my %cfg = load_config();
+
+# Apply command line overrides
+$cfg{dry_run}             = 1 if $cli_dry_run;
+$cfg{auto_accept}         = 1 if $cli_yes;
+$cfg{input_dir}           = $cli_input if defined $cli_input && length $cli_input;
+$cfg{output_dir}          = $cli_output if defined $cli_output && length $cli_output;
+$cfg{tv_output_dir}       = $cli_tv_output if defined $cli_tv_output && length $cli_tv_output;
+$cfg{movie_genre_folders} = $cli_genre_folders if defined $cli_genre_folders;
+$cfg{copy_subtitles}      = $cli_copy_subs if defined $cli_copy_subs;
 
 my $api_key       = $cfg{api_key};
 my $input_dir     = $cfg{input_dir};
@@ -46,12 +82,37 @@ my $excludes_file = $cfg{excludes_file};
 my %exclude_exact;      # full entry strings (e.g. FileBot's NAS-side paths)
 my %exclude_base;       # basenames of entries -- matches across machines/mounts
 my @exclude_glob;       # compiled regexes for glob patterns (* ?)
+
+# Once the user accepts a TV show match the first time, all later episodes of
+# the same show (same TMDB ID) are copied automatically without prompting.
+my %accepted_shows;     # tmdb_id => 1
 load_excludes($excludes_file);
 
 # Initialize TMDB
-my $tmdb = TMDB->new(apikey => $api_key);
+my $tmdb = eval { TMDB->new(apikey => $api_key) };
+die "Failed to initialize TMDB API: $@\n" if $@ || !$tmdb;
+
+# Pre-fetch genre ID -> name maps (one request each for movies and TV).
+my %movie_genres = build_genre_map('movie');
+my %tv_genres    = build_genre_map('tv');
+
+# Track current active partial file copy for atomic cleanup on SIGINT
+my $current_copy_part = undef;
+$SIG{INT} = $SIG{TERM} = sub {
+    my $sig = shift;
+    if ($current_copy_part && -e $current_copy_part) {
+        print "\n[Interrupted by $sig] Removing incomplete partial file: $current_copy_part\n";
+        unlink $current_copy_part;
+    }
+    exit 1;
+};
+
+# Cache season episode titles: "$tv_id:$season" => { ep_num => ep_title }
+my %season_cache;
 
 print "Starting recursive scan of: $input_dir\n";
+print "  Mode: DRY RUN (no files will be copied)\n" if $cfg{dry_run};
+print "  Mode: AUTO-ACCEPT (--yes)\n" if $cfg{auto_accept};
 
 # Recursively walk the input directory tree
 find(
@@ -62,13 +123,64 @@ find(
     $input_dir
 );
 
+# --- Run famCompare.pl (Y/N) -----------------------------------------------
+{
+    my $run_compare;
+    if ($cfg{auto_accept}) {
+        $run_compare = 1;
+    } else {
+        while (1) {
+            print "\nRun Family Media Comparison (famCompare.pl)? [Y/N]: ";
+            my $ans = <STDIN>;
+            last unless defined $ans;   # EOF -- skip
+            chomp $ans;
+            $ans = uc($ans);
+            if ($ans eq 'Y' || $ans eq '') {
+                $run_compare = 1;
+                last;
+            }
+            elsif ($ans eq 'N') {
+                $run_compare = 0;
+                last;
+            }
+            print "  Please enter Y or N.\n";
+        }
+    }
+
+    if ($run_compare) {
+        my $fam_script = File::Spec->catfile(dirname(File::Spec->rel2abs($0)), 'famCompare.pl');
+        $fam_script = '/home/timmccarthey/Public/famCompare.pl' unless -f $fam_script;
+        if (-f $fam_script) {
+            print "Running Family Media Comparison ($fam_script)...\n";
+            # chdir to /tmp before launching so the child process does not
+            # inherit a CWD that sits on a mounted share -- that would hold
+            # the filesystem busy and block umount inside famCompare.pl.
+            my $saved_cwd = do { use Cwd qw(getcwd); getcwd() };
+            chdir('/tmp');
+            system('perl', $fam_script);
+            chdir($saved_cwd) if defined $saved_cwd;
+            if ($? == 0) {
+                print "famCompare.pl completed successfully.\n";
+            } else {
+                warn "famCompare.pl exited with error (code " . ($? >> 8) . ").\n";
+            }
+        } else {
+            warn "famCompare.pl not found at: $fam_script (skipped)\n";
+        }
+    } else {
+        print "Skipping Family Media Comparison.\n";
+    }
+}
+
 sub process_file {
     my $path     = $File::Find::name;   # full path to the current entry
     my $filename = basename($path);     # basename only (no_chdir sets $_ to full path)
 
-    # Don't descend into excluded directories at all.
+    # Don't descend into excluded or metadata directories (Synology @eaDir, .git, etc.)
     if (-d $path) {
-        $File::Find::prune = 1 if is_excluded($path);
+        if ($filename =~ /^\./ || $filename eq '@eaDir' || $filename eq '#recycle' || is_excluded($path)) {
+            $File::Find::prune = 1;
+        }
         return;
     }
 
@@ -107,48 +219,94 @@ sub process_movie {
         return;
     }
 
-    print "Movie search: '$search_query' (Year: "
-        . ($search_year || 'any') . ")\n";
+    # Collect candidate years: from filename + current year range for retries
+    my @candidate_years = collect_candidate_years($filename, $search_year);
 
-    # 2. Query TMDB, preferring a year-constrained search but falling
-    #    back to an unconstrained one when nothing comes back.
-    my $search = $tmdb->search();
-    my @results;
-    if ($search_year) {
-        @results = $search->movie($search_query, { year => $search_year });
-    }
-    @results = $search->movie($search_query) unless @results;
+    my $try_title = $search_query;
+    my $try_year  = $search_year;
+    my $attempt   = 0;
 
-    # 3. Pick the best result rather than blindly taking the first.
-    my $m = pick_best_match(\@results, $search_query, $search_year);
+    MOVIE_RETRY: while (1) {
+        $attempt++;
+        print "Movie search: '$try_title' (Year: " . ($try_year || 'any') . ")\n";
 
-    if ($m) {
+        # 2. Query TMDB, preferring a year-constrained search but falling
+        #    back to an unconstrained one when nothing comes back.
+        my @results;
+        my $search = eval { $tmdb->search() };
+        if ($search) {
+            if ($try_year) {
+                @results = eval { $search->movie($try_title, { year => $try_year }) };
+            }
+            @results = eval { $search->movie($try_title) } unless @results;
+        }
+        if ($@) {
+            warn "TMDB API query error: $@\n";
+        }
+
+        # 3. Pick the best result rather than blindly taking the first.
+        my $m = pick_best_match(\@results, $try_title, $try_year);
+
+        unless ($m) {
+            print "No match found for: '$try_title' (year: " . ($try_year || 'any') . ")\n";
+            my $action = prompt_no_match($try_title, \@candidate_years, \$try_year, \$try_title);
+            last MOVIE_RETRY if $action eq 'skip';
+            next  MOVIE_RETRY if $action eq 'retry';
+            last  MOVIE_RETRY;   # shouldn't reach here
+        }
+
         my $title = $m->{title};
         my $id    = $m->{id};
         my $year  = (defined $m->{release_date} && $m->{release_date} =~ /^(\d{4})/) ? $1 : "0000";
 
+        # Supplement candidate years with years from top TMDB results
+        push_result_years(\@candidate_years, \@results, 'release_date');
+
         print "Match Found: $title ($year) [TMDB ID: $id]\n";
 
-        # 4. Folder and Copy logic
+        # 4. Confirm with the user
+        my $action;
+        if ($cfg{auto_accept}) {
+            print "  Auto-accepting (--yes enabled).\n";
+            $action = 'ok';
+        } else {
+            $action = confirm_match("$title ($year)", \@candidate_years, \$try_year, \$try_title);
+        }
+
+        if ($action eq 'skip') {
+            print "Skipping: $filename\n";
+            last MOVIE_RETRY;
+        }
+        elsif ($action eq 'retry') {
+            next MOVIE_RETRY;
+        }
+
+        # User confirmed -- copy the file
         my $safe_title  = sanitize_filename($title);
         my $folder_name = "$safe_title ($year) {tmdb-$id}";
-        my $target_dir  = "$output_dir/$folder_name";
+        
+        my $genre       = $cfg{movie_genre_folders}
+                        ? get_genre_name($m->{genre_ids}, \%movie_genres)
+                        : "";
+        my $target_dir  = length($genre)
+                        ? "$output_dir/$genre/$folder_name"
+                        : "$output_dir/$folder_name";
 
-        make_path($target_dir) unless -d $target_dir;
+        make_path($target_dir) unless -d $target_dir || $cfg{dry_run};
 
-        my $dest_file = "$target_dir/$safe_title ($year).$ext";
+        my $dest_file = "$target_dir/$safe_title.$ext";
         print "Copying to: $dest_file\n";
 
-        if (copy($path, $dest_file)) {
+        if (safe_copy($path, $dest_file)) {
             print "Success.\n";
             record_processed($path);   # remember this source so we never re-copy it
+            copy_companion_subtitles($path, $dest_file);
             # Download Artwork
             if (my $poster = $m->{poster_path}) {
-                getstore("https://image.tmdb.org/t/p/original" . $poster, "$target_dir/folder.jpg");
+                download_poster($poster, "$target_dir/folder.jpg");
             }
         }
-    } else {
-        print "No match found for: '$search_query'\n";
+        last MOVIE_RETRY;
     }
 }
 
@@ -162,22 +320,28 @@ sub clean_query {
     $name =~ s/[._]+/ /g;                      # dots/underscores -> spaces
     $name =~ s/\bx\s*26([45])\b/x26$1/gi;      # rejoin x 264 -> x264 after split
 
-    # Extract the year (use the LAST year token; release junk follows it).
+    # Extract the year (use the LAST valid release year token; release junk follows it).
     my $search_year = "";
     my @years = $name =~ /\b((?:19|20)\d{2})\b/g;
     if (@years) {
         my $current_year = (localtime)[5] + 1900;
-        my $found_valid = 0;
         for my $y (reverse @years) {
             if ($y >= 1888 && $y <= $current_year + 1) {
                 $search_year = $y;
-                $found_valid = 1;
                 last;
             }
         }
-        $search_year = $years[-1] unless $found_valid;
-        # Everything from the year onward is almost always release metadata.
-        $name =~ s/\b\Q$search_year\E\b.*$//;
+        $search_year = $years[-1] unless length $search_year;
+
+        # Strip from the LAST occurrence of $search_year, provided something remains
+        if ($name =~ /^(.*)\b\Q$search_year\E\b(.*)$/) {
+            my $prefix = $1;
+            my $test_prefix = $prefix;
+            $test_prefix =~ s/^\s+|\s+$//g;
+            if (length $test_prefix) {
+                $name = $prefix;
+            }
+        }
     }
 
     # Drop bracketed groups like [YTS.MX], (2020), {edition}.
@@ -185,13 +349,14 @@ sub clean_query {
 
     # Strip common release / quality / codec / group tags anywhere.
     my @junk = qw(
-        2160p 1080p 720p 480p 4k uhd hdr hdr10 dv dolby vision
-        webrip web-dl webdl web bluray blu-ray brrip bdrip dvdrip hdtv hdrip cam ts
-        x264 x265 h264 h265 hevc avc xvid divx 10bit 8bit
-        aac ac3 eac3 dts ddp5 ddp dd5 dd truehd atmos flac mp3 opus 5 1 7
-        remux proper repack extended unrated uncut remastered
+        2160p 1080p 1080i 720p 576p 480p 4k uhd hdr hdr10 hdr10plus dv dolby vision
+        webrip web-dl webdl web bluray blu-ray brrip bdrip dvdrip hdtv hdrip cam ts r5
+        x264 x265 h264 h265 hevc avc av1 xvid divx 10bit 8bit
+        aac ac3 eac3 dts dtshd dts-hd ddp5 ddp dd5 dd truehd atmos flac mp3 opus 5 1 7
+        remux proper repack extended unrated uncut remastered remaster criterion
         directors director's cut theatrical imax multi dual subbed dubbed sub
-        yify yts rarbg evo fgt ettv galaxyrg tgx
+        vostfr subita ita spa ger fra
+        yify yts rarbg evo fgt ettv galaxyrg tgx rartv eztv
     );
     my $junk_re = join '|', map { quotemeta } @junk;
     $name =~ s/\b(?:$junk_re)\b//gi;
@@ -206,6 +371,11 @@ sub clean_query {
     $name =~ s/[-–—]+/ /g;
     $name =~ s/\s+/ /g;
     $name =~ s/^\s+|\s+$//g;
+
+    # If $name became completely empty, fall back to $search_year
+    if (!length($name) && length($search_year)) {
+        $name = $search_year;
+    }
 
     return ($name, $search_year);
 }
@@ -273,13 +443,32 @@ sub parse_tv {
 
     my ($season, @eps, $before);
 
-    # SxxExx, with optional multi-episode runs: S01E01E02 or S01E01-E02.
-    if ($name =~ /\bS(\d{1,2})[ ._-]?E(\d{1,3})((?:[ ._-]?E\d{1,3})*)/i) {
-        $season  = $1 + 0;
-        $before  = substr($name, 0, $-[0]);
-        push @eps, $2 + 0;
-        my $rest = $3 // "";
-        while ($rest =~ /E(\d{1,3})/gi) { push @eps, $1 + 0 }
+    # SxxExx, with optional multi-episode runs: S01E01E02, S01E01-E02, or S01E01-03
+    # Note: additional episodes must be E-prefixed or dash-prefixed numbers only;
+    # bare \b would match resolution digits like "108" in "1080p" (e.g. S03E03.1080p).
+    if ($name =~ /\bS(\d{1,2})[ ._-]?E(\d{1,3})((?:[ ._-]?(?:E\d{1,3}|-\d{1,3}))*)/i) {
+        $season      = $1 + 0;
+        my $first_ep = $2 + 0;
+        $before      = substr($name, 0, $-[0]);
+        push @eps, $first_ep;
+        my $rest     = $3 // "";
+
+        # Check for range notation: S01E01-03 or S01E01-E03
+        if ($rest =~ /^[ ._-]?-?(\d{1,3})$/i) {
+            my $end_ep = $1 + 0;
+            if ($end_ep > $first_ep && ($end_ep - $first_ep) <= 12) {
+                for my $e (($first_ep + 1) .. $end_ep) {
+                    push @eps, $e;
+                }
+            } else {
+                push @eps, $end_ep;
+            }
+        } else {
+            while ($rest =~ /E(\d{1,3})/gi) {
+                my $e = $1 + 0;
+                push @eps, $e unless grep { $_ == $e } @eps;
+            }
+        }
     }
     # 1x02 / 01x02 style.
     elsif ($name =~ /\b(\d{1,2})x(\d{1,3})\b/i) {
@@ -302,15 +491,31 @@ sub parse_tv {
     };
 }
 
-# Ask TMDB for a single episode's title (best-effort; returns "" on failure).
+# Fetch episode titles using season-level caching to minimize TMDB API calls.
 sub fetch_episode_title {
     my ($tv_id, $season, $episode) = @_;
-    my $url = "https://api.themoviedb.org/3/tv/$tv_id/season/$season/episode/"
-            . "$episode?api_key=$api_key";
-    my $json = get($url) or return "";
-    my $data = eval { decode_json($json) };
-    return "" unless $data && ref $data eq 'HASH';
-    return $data->{name} // "";
+    my $key = "$tv_id:$season";
+    if (!exists $season_cache{$key}) {
+        my $url = "https://api.themoviedb.org/3/tv/$tv_id/season/$season?api_key=$api_key";
+        my $json = eval { get($url) };
+        if ($json) {
+            my $data = eval { decode_json($json) };
+            if ($data && ref $data eq 'HASH' && ref $data->{episodes} eq 'ARRAY') {
+                my %eps;
+                for my $ep (@{ $data->{episodes} }) {
+                    if (defined $ep->{episode_number} && defined $ep->{name}) {
+                        $eps{$ep->{episode_number}} = $ep->{name};
+                    }
+                }
+                $season_cache{$key} = \%eps;
+            } else {
+                $season_cache{$key} = {};
+            }
+        } else {
+            $season_cache{$key} = {};
+        }
+    }
+    return $season_cache{$key}{$episode} // "";
 }
 
 # Handle a single TV episode file: search TMDB TV, then copy into a Plex
@@ -318,78 +523,420 @@ sub fetch_episode_title {
 sub process_tv {
     my ($path, $ext, $tv) = @_;
 
-    my $show = $tv->{show};
+    my $show    = $tv->{show};
     my $ep_list = join ",", map { sprintf("E%02d", $_) } @{ $tv->{episodes} };
-    printf "TV search: '%s' (Year: %s) S%02d %s\n",
-        $show, ($tv->{year} || 'any'), $tv->{season}, $ep_list;
 
-    my $search = $tmdb->search();
-    my @results;
-    if ($tv->{year}) {
-        @results = $search->tv($show, { first_air_date_year => $tv->{year} });
+    # Collect candidate years from the original filename for retries
+    my $orig_filename = basename($path);
+    my @candidate_years = collect_candidate_years($orig_filename, $tv->{year});
+
+    my $try_title = $show;
+    my $try_year  = $tv->{year};
+
+    TV_RETRY: while (1) {
+        printf "TV search: '%s' (Year: %s) S%02d %s\n",
+            $try_title, ($try_year || 'any'), $tv->{season}, $ep_list;
+
+        my @results;
+        my $search = eval { $tmdb->search() };
+        if ($search) {
+            if ($try_year) {
+                @results = eval { $search->tv($try_title, { first_air_date_year => $try_year }) };
+            }
+            @results = eval { $search->tv($try_title) } unless @results;
+        }
+        if ($@) {
+            warn "TMDB API query error: $@\n";
+        }
+
+        my $m = pick_best_match(\@results, $try_title, $try_year, 'name', 'first_air_date');
+        unless ($m) {
+            print "No TV match found for: '$try_title' (year: " . ($try_year || 'any') . ")\n";
+            my $action = prompt_no_match($try_title, \@candidate_years, \$try_year, \$try_title);
+            last TV_RETRY if $action eq 'skip';
+            next  TV_RETRY if $action eq 'retry';
+            last  TV_RETRY;
+        }
+
+        my $title = $m->{name} // $m->{original_name};
+        my $id    = $m->{id};
+        my $year  = (defined $m->{first_air_date} && $m->{first_air_date} =~ /^(\d{4})/)
+                  ? $1 : "0000";
+
+        # Supplement candidate years with years from top TMDB results
+        push_result_years(\@candidate_years, \@results, 'first_air_date');
+
+        print "Match Found: $title ($year) [TMDB ID: $id]\n";
+
+        # Confirm with the user -- unless this show was already accepted earlier
+        # in this run, in which case all subsequent episodes are auto-accepted.
+        my $action;
+        if ($accepted_shows{$id} || $cfg{auto_accept}) {
+            if ($accepted_shows{$id}) {
+                print "  Auto-accepting (show previously confirmed this run).\n";
+            } else {
+                print "  Auto-accepting (--yes enabled).\n";
+            }
+            $action = 'ok';
+        } else {
+            $action = confirm_match("$title ($year)", \@candidate_years, \$try_year, \$try_title);
+        }
+
+        if ($action eq 'skip') {
+            print "Skipping: $orig_filename\n";
+            last TV_RETRY;
+        }
+        elsif ($action eq 'retry') {
+            next TV_RETRY;
+        }
+
+        # User confirmed -- copy the file
+        my $safe_title  = sanitize_filename($title);
+        my $show_folder = "$safe_title ($year) {tmdb-$id}";
+        my $season_str  = sprintf("%02d", $tv->{season});
+        my $season_dir  = "$tv_output_dir/$show_folder/Season $season_str";
+
+        make_path($season_dir) unless -d $season_dir || $cfg{dry_run};
+
+        # Episode code: S01E02 (single) or S01E02-E03 (multi-episode file).
+        my $ep_code = "S$season_str" . "E"
+            . join("-E", map { sprintf("%02d", $_) } @{ $tv->{episodes} });
+
+        # Best-effort episode title (only meaningful for single-episode files).
+        my $ep_suffix = "";
+        if (@{ $tv->{episodes} } == 1) {
+            my $ep_name = fetch_episode_title($id, $tv->{season}, $tv->{episodes}[0]);
+            $ep_suffix = " - " . sanitize_filename($ep_name) if length $ep_name;
+        }
+
+        my $dest_file = "$season_dir/$safe_title - $ep_code$ep_suffix.$ext";
+        print "Copying to: $dest_file\n";
+
+        if (safe_copy($path, $dest_file)) {
+            print "Success.\n";
+            record_processed($path);   # remember this source so we never re-copy it
+            copy_companion_subtitles($path, $dest_file);
+            $accepted_shows{$id} = 1;  # auto-accept remaining episodes of this show
+            # Show poster (once per show folder).
+            my $poster_dest = "$tv_output_dir/$show_folder/folder.jpg";
+            if (my $poster = $m->{poster_path}) {
+                download_poster($poster, $poster_dest);
+            }
+        }
+        last TV_RETRY;
     }
-    @results = $search->tv($show) unless @results;
+}
 
-    my $m = pick_best_match(\@results, $show, $tv->{year}, 'name', 'first_air_date');
-    unless ($m) {
-        print "No TV match found for: '$show'\n";
-        return;
+# --- Atomic copy & Subtitle handling ---------------------------------------
+
+# Safe file copy: writes to a temporary .part file and atomically renames.
+# Checks existing destination files to prevent unnecessary transfers.
+sub safe_copy {
+    my ($src, $dest) = @_;
+
+    if ($cfg{dry_run}) {
+        print "  [DRY RUN] Would copy: $src -> $dest\n";
+        return 1;
     }
 
-    my $title = $m->{name} // $m->{original_name};
-    my $id    = $m->{id};
-    my $year  = (defined $m->{first_air_date} && $m->{first_air_date} =~ /^(\d{4})/)
-              ? $1 : "0000";
-
-    print "Match Found: $title ($year) [TMDB ID: $id]\n";
-
-    my $safe_title  = sanitize_filename($title);
-    my $show_folder = "$safe_title ($year) {tmdb-$id}";
-    my $season_str  = sprintf("%02d", $tv->{season});
-    my $season_dir  = "$tv_output_dir/$show_folder/Season $season_str";
-
-    make_path($season_dir) unless -d $season_dir;
-
-    # Episode code: s01e02 (single) or s01e02-e03 (multi-episode file).
-    my $ep_code = "s$season_str" . "e"
-        . join("-e", map { sprintf("%02d", $_) } @{ $tv->{episodes} });
-
-    # Best-effort episode title (only meaningful for single-episode files).
-    my $ep_suffix = "";
-    if (@{ $tv->{episodes} } == 1) {
-        my $ep_name = fetch_episode_title($id, $tv->{season}, $tv->{episodes}[0]);
-        $ep_suffix = " - " . sanitize_filename($ep_name) if length $ep_name;
-    }
-
-    my $dest_file = "$season_dir/$safe_title ($year) - $ep_code$ep_suffix.$ext";
-    print "Copying to: $dest_file\n";
-
-    if (copy($path, $dest_file)) {
-        print "Success.\n";
-        record_processed($path);   # remember this source so we never re-copy it
-        # Show poster (once per show folder).
-        my $poster_dest = "$tv_output_dir/$show_folder/folder.jpg";
-        if ((my $poster = $m->{poster_path}) && !-e $poster_dest) {
-            getstore("https://image.tmdb.org/t/p/original" . $poster, $poster_dest);
+    if (-e $dest) {
+        my $src_size  = -s $src  // 0;
+        my $dest_size = -s $dest // 0;
+        if ($src_size > 0 && $src_size == $dest_size) {
+            print "  Notice: Destination already exists with identical size ($dest_size bytes). Skipping re-copy.\n";
+            return 1;
+        } else {
+            print "  Warning: Destination already exists ($dest_size bytes vs src $src_size bytes). Overwriting...\n";
         }
     }
+
+    my $part = "$dest.part";
+    $current_copy_part = $part;
+    unlink $part if -e $part;
+
+    if (!copy($src, $part)) {
+        warn "  Copy failed: $!\n";
+        unlink $part if -e $part;
+        $current_copy_part = undef;
+        return 0;
+    }
+
+    if (!rename($part, $dest)) {
+        warn "  Failed to rename $part to $dest: $!\n";
+        unlink $part if -e $part;
+        $current_copy_part = undef;
+        return 0;
+    }
+
+    $current_copy_part = undef;
+    return 1;
+}
+
+# Automatically copy companion subtitles (.srt, .vtt, etc.) matching the video.
+sub copy_companion_subtitles {
+    my ($src_video_path, $dest_video_path) = @_;
+    return unless $cfg{copy_subtitles};
+
+    my $src_dir  = dirname($src_video_path);
+    my $src_file = basename($src_video_path);
+    (my $src_stem = $src_file) =~ s/\.[^.]+$//;
+
+    my $dest_dir  = dirname($dest_video_path);
+    my $dest_file = basename($dest_video_path);
+    (my $dest_stem = $dest_file) =~ s/\.[^.]+$//;
+
+    opendir(my $dh, $src_dir) or return;
+    my @files = readdir($dh);
+    closedir($dh);
+
+    for my $f (@files) {
+        next if $f =~ /^\./;
+        if ($f =~ /^(\Q$src_stem\E)(.*)\.(srt|vtt|sub|idx)$/i) {
+            my $extra_tags = $2 // "";
+            my $sub_ext    = lc($3);
+            my $src_sub    = "$src_dir/$f";
+            next unless -f $src_sub;
+
+            my $dest_sub = "$dest_dir/$dest_stem$extra_tags.$sub_ext";
+            print "  Copying companion subtitle: $f -> " . basename($dest_sub) . "\n";
+            safe_copy($src_sub, $dest_sub);
+        }
+    }
+}
+
+# Download poster image safely with HTTP status and content validation.
+sub download_poster {
+    my ($poster_path, $dest_file) = @_;
+    return unless $poster_path;
+
+    if ($cfg{dry_run}) {
+        print "  [DRY RUN] Would download poster to: $dest_file\n";
+        return;
+    }
+    return if -e $dest_file && -s $dest_file > 0;
+
+    my $url = "https://image.tmdb.org/t/p/original" . $poster_path;
+    my $tmp = "$dest_file.tmp";
+    my $rc  = getstore($url, $tmp);
+
+    if (is_success($rc) && -s $tmp > 0) {
+        rename $tmp, $dest_file;
+    } else {
+        unlink $tmp if -e $tmp;
+        warn "  Notice: Failed to download poster ($url, status: $rc)\n" unless is_success($rc);
+    }
+}
+
+# --- Interactive confirmation helpers -------------------------------------
+
+# After a TMDB match is found, ask the user to confirm, retry with a different
+# year or title, or skip the file entirely.
+# Returns: 'ok' | 'retry' | 'skip'
+# Side-effect on 'retry': updates $$year_ref and/or $$title_ref.
+sub confirm_match {
+    my ($label, $candidate_years, $year_ref, $title_ref) = @_;
+
+    while (1) {
+        print "\n  Proposed match: $label\n";
+        print "  [Y] Accept and copy\n";
+        print "  [N] Reject -- retry with a different year\n";
+        print "  [T] Edit search title\n" if defined $title_ref;
+        print "  [S] Skip this file\n";
+        print "  Choice [" . (defined $title_ref ? "Y/N/T/S" : "Y/N/S") . "]: ";
+        my $ans = <STDIN>;
+        return 'skip' unless defined $ans;   # EOF
+        chomp $ans;
+        $ans = uc($ans);
+
+        return 'ok'   if $ans eq 'Y' || $ans eq '';
+        return 'skip' if $ans eq 'S';
+
+        if ($ans eq 'T' && defined $title_ref) {
+            print "  Enter new search title: ";
+            my $new_t = <STDIN>;
+            return 'skip' unless defined $new_t;
+            chomp $new_t;
+            $new_t =~ s/^\s+|\s+$//g;
+            if (length $new_t) {
+                $$title_ref = $new_t;
+                return 'retry';
+            }
+            print "  Title cannot be empty.\n";
+            next;
+        }
+
+        if ($ans eq 'N') {
+            return prompt_no_match($label, $candidate_years, $year_ref, $title_ref);
+        }
+        print "  Invalid choice.\n";
+    }
+}
+
+# Called when the user rejects a match OR when no match was found.
+# Presents a numbered list of options (candidate years, title edit, custom year, skip).
+sub prompt_no_match {
+    my ($context, $candidate_years, $year_ref, $title_ref) = @_;
+
+    # De-duplicate and sort descending (most recent first)
+    my @years = do {
+        my %seen;
+        grep { !$seen{$_}++ } sort { $b <=> $a } @$candidate_years;
+    };
+
+    print "\n  Retry search for: $context\n";
+    print "  Choose an option:\n";
+
+    my $idx = 1;
+    my @menu;
+    for my $y (@years) {
+        printf "    [%d] Search with year %s\n", $idx, $y;
+        push @menu, { type => 'year', val => $y };
+        $idx++;
+    }
+    printf "    [%d] Any year (no year filter)\n", $idx;
+    push @menu, { type => 'year', val => '' };
+    $idx++;
+
+    printf "    [%d] Enter a custom year\n", $idx;
+    push @menu, { type => 'custom_year' };
+    $idx++;
+
+    if (defined $title_ref) {
+        printf "    [%d] Edit search title\n", $idx;
+        push @menu, { type => 'custom_title' };
+        $idx++;
+    }
+
+    printf "    [%d] Skip this file\n", $idx;
+    push @menu, { type => 'skip' };
+
+    while (1) {
+        print "  Choice [1-$idx]: ";
+        my $ans = <STDIN>;
+        return 'skip' unless defined $ans;   # EOF / Ctrl-D
+        chomp $ans;
+        next unless $ans =~ /^\d+$/;
+        my $n = int($ans);
+
+        if ($n >= 1 && $n <= $idx) {
+            my $item = $menu[$n - 1];
+            if ($item->{type} eq 'skip') {
+                return 'skip';
+            }
+            elsif ($item->{type} eq 'custom_year') {
+                print "  Enter year (4 digits): ";
+                my $cy = <STDIN>;
+                return 'skip' unless defined $cy;
+                chomp $cy;
+                if ($cy =~ /^(19|20)\d{2}$/) {
+                    $$year_ref = $cy;
+                    return 'retry';
+                }
+                print "  Invalid year. Please enter a 4-digit year (e.g. 2005).\n";
+                next;
+            }
+            elsif ($item->{type} eq 'custom_title') {
+                print "  Enter new search title: ";
+                my $new_t = <STDIN>;
+                return 'skip' unless defined $new_t;
+                chomp $new_t;
+                $new_t =~ s/^\s+|\s+$//g;
+                if (length $new_t) {
+                    $$title_ref = $new_t;
+                    return 'retry';
+                }
+                print "  Title cannot be empty.\n";
+                next;
+            }
+            elsif ($item->{type} eq 'year') {
+                $$year_ref = $item->{val};
+                return 'retry';
+            }
+        }
+        print "  Invalid choice.\n";
+    }
+}
+
+# Extract all plausible release years from a filename plus an already-known
+# year hint.  Returns a de-duplicated list (order preserved).
+sub collect_candidate_years {
+    my ($filename, $known_year) = @_;
+    my $current_year = (localtime)[5] + 1900;
+    my @years;
+    push @years, $known_year if $known_year && $known_year =~ /^\d{4}$/;
+    my @found = $filename =~ /\b((19|20)\d{2})\b/g;
+    for my $y (@found) {
+        push @years, $y if $y >= 1888 && $y <= $current_year + 1;
+    }
+    my %seen;
+    return grep { !$seen{$_}++ } @years;
+}
+
+# Pull air/release years from top-N TMDB result rows and add to the candidates
+# list (in place).  $date_key is 'release_date' or 'first_air_date'.
+sub push_result_years {
+    my ($candidates, $results, $date_key) = @_;
+    my %seen = map { $_ => 1 } @$candidates;
+    my $current_year = (localtime)[5] + 1900;
+    for my $r (@{$results}[0..4]) {   # top 5 results
+        last unless defined $r;
+        next unless defined $r->{$date_key} && $r->{$date_key} =~ /^(\d{4})/;
+        my $y = $1;
+        next unless $y >= 1888 && $y <= $current_year + 1;
+        push @$candidates, $y unless $seen{$y}++;
+    }
+}
+
+# --- Genre helpers --------------------------------------------------------
+
+# Fetch the TMDB genre list for 'movie' or 'tv' and return a hash of
+# { genre_id => genre_name }.  Falls back to an empty hash on any error.
+sub build_genre_map {
+    my ($media_type) = @_;   # 'movie' or 'tv'
+    my $url  = "https://api.themoviedb.org/3/genre/$media_type/list?api_key=$api_key";
+    my $json = eval { get($url) };
+    unless ($json) {
+        warn "Notice: Could not fetch TMDB $media_type genre list (HTTP request failed). Genre classification will fallback to 'Other'.\n";
+        return ();
+    }
+    my $data = eval { decode_json($json) };
+    return () unless $data && ref $data eq 'HASH' && ref $data->{genres} eq 'ARRAY';
+    return map { $_->{id} => $_->{name} } @{ $data->{genres} };
+}
+
+# Given an arrayref of genre IDs and a genre-map hashref, return the name
+# of the first/primary genre, or "Other" when none is available.
+sub get_genre_name {
+    my ($ids, $map) = @_;
+    if ($ids && ref $ids eq 'ARRAY' && @$ids) {
+        for my $id (@$ids) {
+            my $name = $map->{$id};
+            return sanitize_filename($name) if defined $name && length $name;
+        }
+    }
+    return 'Other';
 }
 
 # --- Config / environment --------------------------------------------------
 
 # Load settings from env vars, then botfile.conf, then built-in defaults.
 sub load_config {
+    my $script_dir = dirname(File::Spec->rel2abs($0));
     my %defaults = (
-        api_key           => '',    # set in botfile.conf or $BOTFILE_API_KEY
-        input_dir         => '/home/timmccarthey/Videos',
-        output_dir        => '/home/timmccarthey/Documents',
-        tv_output_dir     => '/home/timmccarthey/Documents/TV Shows',
-        require_nas_mount => 0,
-        excludes_file     => '',    # empty = exclusions/history disabled
+        api_key             => '',    # set in botfile.conf or $BOTFILE_API_KEY
+        input_dir           => '/home/timmccarthey/Downloads/Local',
+        output_dir          => '/home/timmccarthey/Documents',
+        tv_output_dir       => '/home/timmccarthey/Documents/TV Shows',
+        require_nas_mount   => 0,
+        excludes_file       => '',    # empty = exclusions/history disabled
+        movie_genre_folders => 1,
+        copy_subtitles      => 1,
+        dry_run             => 0,
+        auto_accept         => 0,
     );
 
     # Locate botfile.conf next to this script, independent of the cwd.
-    my $conf = dirname(File::Spec->rel2abs($0)) . '/botfile.conf';
+    my $conf = "$script_dir/botfile.conf";
     my %file;
     if (open my $fh, '<', $conf) {
         while (my $line = <$fh>) {
@@ -403,11 +950,11 @@ sub load_config {
     }
 
     my %env = (
-        api_key       => $ENV{BOTFILE_API_KEY},
-        input_dir     => $ENV{BOTFILE_INPUT_DIR},
-        output_dir    => $ENV{BOTFILE_OUTPUT_DIR},
-        tv_output_dir => $ENV{BOTFILE_TV_OUTPUT_DIR},
-        excludes_file => $ENV{BOTFILE_EXCLUDES_FILE},
+        api_key            => $ENV{BOTFILE_API_KEY},
+        input_dir          => $ENV{BOTFILE_INPUT_DIR},
+        output_dir         => $ENV{BOTFILE_OUTPUT_DIR},
+        tv_output_dir      => $ENV{BOTFILE_TV_OUTPUT_DIR},
+        excludes_file      => $ENV{BOTFILE_EXCLUDES_FILE},
     );
 
     my %cfg;
@@ -419,6 +966,13 @@ sub load_config {
     $cfg{require_nas_mount} =
         ($cfg{require_nas_mount} && $cfg{require_nas_mount} !~ /^(0|no|false|off)$/i)
         ? 1 : 0;
+    $cfg{movie_genre_folders} =
+        ($cfg{movie_genre_folders} && $cfg{movie_genre_folders} !~ /^(0|no|false|off)$/i)
+        ? 1 : 0;
+    $cfg{copy_subtitles} =
+        ($cfg{copy_subtitles} && $cfg{copy_subtitles} !~ /^(0|no|false|off)$/i)
+        ? 1 : 0;
+
     return %cfg;
 }
 
@@ -450,6 +1004,14 @@ MSG
 
 # --- Exclusions / copy history ---------------------------------------------
 
+# True if filename is too generic to exclude globally by basename
+sub is_generic_basename {
+    my ($name) = @_;
+    return 1 if $name =~ /^(sample|preview|track\d*|cd\d*|disc\d*|part\d*|e?\d{1,3})\.(mkv|avi|mp4|mov)$/i;
+    return 1 if length($name) <= 6;
+    return 0;
+}
+
 # Read the excludes file into %exclude_exact (literal names/paths) and
 # @exclude_glob (compiled regexes for entries containing * or ?). Missing
 # file is fine -- it just means nothing is excluded yet.
@@ -468,8 +1030,9 @@ sub load_excludes {
             $exclude_exact{$line} = 1;
             # Index the basename too, so a FileBot entry recorded as a
             # NAS-side path (/volume1/Torrent/foo.mkv) still matches the same
-            # release seen locally (~/Downloads/foo.mkv).
-            $exclude_base{ basename($line) } = 1;
+            # release seen locally (~/Downloads/foo.mkv), unless it is a generic name.
+            my $base = basename($line);
+            $exclude_base{$base} = 1 unless is_generic_basename($base);
         }
         $n++;
     }
@@ -512,8 +1075,11 @@ sub is_excluded {
 # runs skip it. Also updates the in-memory set for the current run.
 sub record_processed {
     my ($path) = @_;
+    return if $cfg{dry_run};
+
+    my $base = basename($path);
     $exclude_exact{$path} = 1;
-    $exclude_base{ basename($path) } = 1;
+    $exclude_base{$base} = 1 unless is_generic_basename($base);
     return unless defined $excludes_file && length $excludes_file;
     if (open my $fh, '>>', $excludes_file) {
         print {$fh} "$path\n";
@@ -521,4 +1087,21 @@ sub record_processed {
     } else {
         warn "Could not update excludes file '$excludes_file': $!\n";
     }
+}
+
+# Print help/usage documentation.
+sub print_usage {
+    print <<"USAGE";
+Usage: $0 [options]
+
+Options:
+  -n, --dry-run          Simulate matches and renaming without copying files or downloading posters
+  -y, --yes              Auto-accept matches without interactive confirmation prompts
+  -i, --input <dir>      Override input directory to scan
+  -o, --output <dir>     Override movies output directory
+  --tv-output <dir>      Override TV shows output directory
+  --no-genre-folders     Disable movie primary-genre subfolders (sort directly into movie root)
+  --no-subtitles         Disable copying companion subtitle files (.srt, .vtt, etc.)
+  -h, --help             Show this help screen
+USAGE
 }

@@ -111,13 +111,12 @@ my %shares     = %{$shares_ref};
 # Aggregate virtual shares: mount/copy to all members simultaneously.
 # The first member is the "representative" shown in the remote pane.
 my %aggregate_shares = (
-    'movies-all' => [qw(mom-movies dennis-movies mike-movies)],
-    'shows-all'  => [qw(mom-shows  dennis-shows  mike-shows)],
-);
-
-# Local drives: already OS-managed mounts — no sudo mount/umount needed.
-my %local_drives = (
-    'bigstorage' => '/run/media/timmccarthey/BIGSTORAGE',
+    'movies-all'          => [qw(mom-movies dennis-movies mike-movies)],
+    'shows-all'           => [qw(mom-shows  dennis-shows  mike-shows)],
+    'mike-dennis-movies'  => [qw(mike-movies  dennis-movies)],
+    'mike-dennis-shows'   => [qw(mike-shows   dennis-shows)],
+    'mom-dennis-movies'   => [qw(mom-movies   dennis-movies)],
+    'mom-dennis-shows'    => [qw(mom-shows    dennis-shows)],
 );
 
 my $mount_opts_template = join(',',
@@ -219,7 +218,7 @@ my $share_entry = $toolbar->BrowseEntry(
     -variable => \$selected_share,
     -state    => 'readonly',
     -width    => 22,
-    -choices  => [sort(keys %shares, keys %aggregate_shares, keys %local_drives)],
+    -choices  => [sort(keys %shares, keys %aggregate_shares)],
     -browsecmd => \&load_remote_share,
     -bg       => $C_CARD,
     -fg       => $C_SHARE_FG,
@@ -730,24 +729,6 @@ sub update_remote_disk_info {
 sub load_remote_share {
     return unless $selected_share;
 
-    if (exists $local_drives{$selected_share}) {
-        my $path = $local_drives{$selected_share};
-        unless (-d $path) {
-            $status_label->configure(-text => "Drive not found: $path", -fg => '#C05050');
-            $mw->messageBox(
-                -title   => 'Drive Not Available',
-                -message => "Could not access '$selected_share'.\nCheck that the drive is plugged in.",
-                -type    => 'OK',
-                -icon    => 'error',
-            );
-            return;
-        }
-        $remote_path       = $path;
-        $remote_start_path = $path;
-        refresh_remote_list();
-        update_remote_disk_info();
-        return;
-    }
 
     if (exists $aggregate_shares{$selected_share}) {
         my @members = @{$aggregate_shares{$selected_share}};
